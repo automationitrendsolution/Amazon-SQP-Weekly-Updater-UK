@@ -2,7 +2,8 @@
 
 A report for another week, report type or marketplace is refused as a whole; a
 single bad row (unrequested ASIN, missing query, negative or fractional count) is
-rejected and listed, never written.
+rejected and listed, never written. A row whose query Amazon sent as blank text names no
+search query to store: it is skipped with a warning and does not stop the week.
 """
 from __future__ import annotations
 
@@ -149,8 +150,12 @@ def parse_report(payload: dict, start: date, end: date, requested_asins: Iterabl
             record["asin"] = asin
 
             query = (item.get("searchQueryData") or {}).get("searchQuery")
-            if not isinstance(query, str) or not query.strip():
+            if not isinstance(query, str):
                 raise ValueError("missing search query")
+            if not query.strip():
+                result.warnings.append(f"Skipped a row of {asin}: Amazon sent a blank search query (volume "
+                                       f"{item['searchQueryData'].get('searchQueryVolume')})")
+                continue
             record["search_query"] = query.strip()
             record["search_query_normalized"] = normalize_query(query)
 

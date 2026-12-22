@@ -567,7 +567,8 @@ This project is the UK copy of `amazon-sqp-weekly-updater` (US). The code and ch
 
 A row is rejected, and the week not written, if it has an ASIN that wasn't requested, no search query, a
 negative or fractional count, or no `searchQueryVolume` / `asinImpressionCount`. Exact duplicate rows are
-dropped; conflicting duplicates make the whole report refused.
+dropped; conflicting duplicates make the whole report refused. A row whose search query Amazon sent as blank
+text is skipped with a warning, and the rest of the week is written.
 
 </details>
 

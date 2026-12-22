@@ -87,7 +87,7 @@ def test_bad_rows_rejected_not_written(report_factory, item_factory):
     items = [
         item_factory(),
         item_factory(asin="B0NOTASKED"),
-        item_factory(query="   "),
+        item_factory(query=None),
         item_factory(query="negative", impressionData__asinImpressionCount=-1),
         item_factory(query="fraction", clickData__asinClickCount=1.5),
         item_factory(query="empty", searchQueryData__searchQueryVolume=None),
@@ -100,6 +100,12 @@ def test_bad_rows_rejected_not_written(report_factory, item_factory):
     assert "negative" in reasons
     assert "not an integer" in reasons
     assert "incomplete row" in reasons
+
+
+def test_blank_search_query_is_skipped_with_a_warning(report_factory, item_factory):
+    result = parse(report_factory([item_factory(), item_factory(query=""), item_factory(query="   ")]))
+    assert len(result.records) == 1 and not result.rejected
+    assert sum("blank search query" in w for w in result.warnings) == 2
 
 
 def test_missing_optional_metric_warns(report_factory, item_factory):
