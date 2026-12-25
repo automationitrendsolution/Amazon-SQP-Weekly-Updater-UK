@@ -359,6 +359,13 @@ There are only two:
 | Test: scrape 20 pages and show what would be stored (nothing written to MySQL) | `run.py --weekly-scrape --dry-run --max-pages 20` |
 | Scrape and store (what cron runs) | `run.py --weekly-scrape` |
 | The same for one particular week | add `--week 2026-10-25 2026-10-31` |
+| Catch up several weeks in one go, until they are all done | add `--weeks 2026-11-08 2026-12-12` |
+
+With `--weeks FROM TO` (a Sunday and a Saturday) it goes through every week in between, oldest first, skips the
+finished ones, opens all the pages left (no 400-page limit unless you add `--max-pages`) and stores each week
+as soon as it is done. If the internet or MySQL drops, it waits 5 minutes and carries on, for up to 2 hours
+without progress. A sign-in or captcha problem stops it at once (exit 4). One Ctrl+C stops it and keeps
+everything saved; the same command carries on later.
 
 Without `--week`, it works on the oldest week since `SC_COMPETITORS_FROM` that isn't finished, which is
 normally the latest one.

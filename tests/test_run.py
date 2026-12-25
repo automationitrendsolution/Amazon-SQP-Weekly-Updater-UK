@@ -265,3 +265,84 @@ def test_weekly_scrape_stores_a_scraped_week_that_was_not_stored_yet(monkeypatch
     (folder / "B0TESTAAAA_q.json").write_text('{"search_query": "q"}', encoding="utf-8")
     assert run.main(["--weekly-scrape"]) == 0
     assert calls == [(dt.date(2026, 10, 25), dt.date(2026, 10, 31))]
+
+
+def test_weeks_option_is_checked():
+    for argv in (["--weekly", "--weeks", "2026-11-08", "2026-12-12"],
+                 ["--weekly-scrape", "--week", "2026-11-08", "2026-11-14", "--weeks", "2026-11-08", "2026-12-12"]):
+        with pytest.raises(SystemExit):
+            parse(argv)
+    assert run._week_range("2026-11-08", "2026-12-12") == [
+        (dt.date(2026, 11, 8), dt.date(2026, 11, 14)), (dt.date(2026, 11, 15), dt.date(2026, 11, 21)),
+        (dt.date(2026, 11, 22), dt.date(2026, 11, 28)), (dt.date(2026, 11, 29), dt.date(2026, 12, 5)),
+        (dt.date(2026, 12, 6), dt.date(2026, 12, 12))]
+    for first, last in (("2026-11-09", "2026-12-12"), ("2026-11-08", "2026-12-11"), ("2026-12-06", "2026-11-14")):
+        with pytest.raises(run.PeriodError):
+            run._week_range(first, last)
+
+
+@pytest.fixture
+def two_weeks(monkeypatch):
+    """Weeks ending 2026-11-14 (finished and stored) and 2026-11-21 (two pages, none saved); a fake scrape saves
+    pages as told by ``script``: an int saves that many pages, an exception is raised after saving none."""
+    from app import competitors
+
+    settings = run.load_settings()
+    monkeypatch.setattr(competitors, "queries_for_week", lambda s, start, end, asins, top: {"B0TESTAAAA": ["a", "b"]})
+    done = settings.data_dir / "sellercentral" / "2026-11-14"
+    done.mkdir(parents=True)
+    for q in ("a", "b"):
+        competitors.page_file(done, "B0TESTAAAA", q).write_text(json.dumps({"search_query": q}), encoding="utf-8")
+    loaded = {dt.date(2026, 11, 14): 2}
+    monkeypatch.setattr(run, "_loaded_pages", lambda s, end: loaded.get(end, 0))
+    monkeypatch.setattr(run, "RETRY_WAIT_SECONDS", 0)
+    script, calls = [], []
+
+    def fake_week(args, s, logger, start, end, asins, max_new):
+        calls.append((end, max_new))
+        step = script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        folder = s.data_dir / "sellercentral" / end.isoformat()
+        folder.mkdir(parents=True, exist_ok=True)
+        for q in ("a", "b")[:step]:
+            competitors.page_file(folder, "B0TESTAAAA", q).write_text(json.dumps({"search_query": q}),
+                                                                    encoding="utf-8")
+        loaded[end] = len(list(folder.glob("*.json")))  # what _store records
+        return 0, "stored"
+
+    monkeypatch.setattr(run, "_scrape_week", fake_week)
+    return script, calls
+
+
+def test_weeks_skips_finished_weeks_and_retries_a_lost_connection(two_weeks, capsys):
+    script, calls = two_weeks
+    script.extend([RuntimeError("net::ERR_NAME_NOT_RESOLVED"), 2])
+    assert run.main(["--weekly-scrape", "--weeks", "2026-11-08", "2026-11-21"]) == 0
+    # Nov 14 is skipped; Nov 21 fails once, then is tried again (no page limit) and stored.
+    assert [c[0] for c in calls] == [dt.date(2026, 11, 21)] * 2 and calls[0][1] is None
+    assert "done (2 weeks)" in capsys.readouterr().out
+
+
+def test_weeks_stops_on_a_sign_in_problem(two_weeks):
+    from app.sellercentral import SellerCentralError
+
+    script, calls = two_weeks
+    script.append(SellerCentralError("the saved Seller Central sign-in has expired"))
+    assert run.main(["--weekly-scrape", "--weeks", "2026-11-08", "2026-11-21"]) == 4
+    assert len(calls) == 1
+
+
+def test_weeks_gives_up_after_too_many_failures_in_a_row(two_weeks, monkeypatch):
+    script, calls = two_weeks
+    monkeypatch.setattr(run, "RETRY_LIMIT", 2)
+    script.extend([RuntimeError("down")] * 3)
+    assert run.main(["--weekly-scrape", "--weeks", "2026-11-15", "2026-11-21"]) == 1
+    assert len(calls) == 3
+
+
+def test_weeks_moves_on_when_a_page_cannot_be_saved(two_weeks):
+    script, calls = two_weeks
+    script.append(1)  # the whole week was gone through; one page stays empty
+    assert run.main(["--weekly-scrape", "--weeks", "2026-11-15", "2026-11-21"]) == 0
+    assert len(calls) == 1

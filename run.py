@@ -50,7 +50,7 @@ sys.dont_write_bytecode = True  # no __pycache__ folders in the project; set bef
 from app import __version__, powerbi, report, spapi
 from app.asins import AsinList, load_asin_list
 from app.config import Settings, load_settings
-from app.exceptions import ConfigurationError, DatabaseError, PipelineError
+from app.exceptions import ConfigurationError, DatabaseError, PeriodError, PipelineError
 from app.logging_config import append_run, configure_logging, get_logger
 from app.schedule import RunLock, check_available, latest_completed_week, parse_date, today_in, validate_week
 from app.schema import canonical_fields
@@ -73,6 +73,8 @@ Competitor data, Seller Central UK (web scraping -> BrandAnalytics_Competitor_UK
   python run.py --weekly-scrape                           scrape up to 400 pages of the oldest unfinished week
                                                           and store them (cron, 3 times a day)
   python run.py --weekly-scrape --week 2026-10-25 2026-10-31   the same for one particular week
+  python run.py --weekly-scrape --weeks 2026-11-08 2026-12-12  every week in that range, oldest first, all pages
+                                                          left; retries a lost connection by itself
 
 exit codes:
   0 success · 1 unexpected · 2 config · 3 MySQL · 4 Seller Central sign-in / page · 5 bad or unavailable week
@@ -101,8 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
                             "--dry-run: show what would be stored; nothing written to MySQL.")
     parser.add_argument("--week", nargs=2, metavar=("START", "END"),
                         help="With --weekly-scrape: this week (Sunday and Saturday) instead of the oldest unfinished.")
-    parser.add_argument("--max-pages", type=int, default=400, metavar="N",
-                        help="With --weekly-scrape: new pages to open in this run (default 400, about 3 hours).")
+    parser.add_argument("--weeks", nargs=2, metavar=("FROM", "TO"),
+                        help="With --weekly-scrape: every week from FROM (a Sunday) to TO (a Saturday), oldest first, "
+                             "until all are scraped and stored. Finished weeks are skipped; no page limit unless "
+                             "--max-pages is given; a lost connection is retried every 5 minutes for up to 2 hours.")
+    parser.add_argument("--max-pages", type=int, default=None, metavar="N",
+                        help="With --weekly-scrape: new pages to open in this run (default 400, about 3 hours; "
+                             "with --weeks: no limit).")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--dry-run", action="store_true", help="Fetch, validate and preview; never writes.")
     action.add_argument("--apply", action="store_true", help="Write the validated changes to MySQL.")
@@ -129,6 +136,10 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error("--weekly-scrape stores by itself; use --dry-run to preview")
     if args.week and not args.weekly_scrape:
         parser.error("--week is for --weekly-scrape")
+    if args.weeks and not args.weekly_scrape:
+        parser.error("--weeks is for --weekly-scrape")
+    if args.weeks and args.week:
+        parser.error("use --week or --weeks, not both")
     if args.period and not (args.dry_run or args.apply):
         parser.error("--period requires --dry-run or --apply")
     if (args.downloaded_only or args.no_insert) and not args.period:
@@ -202,9 +213,9 @@ def _run(args: argparse.Namespace, settings: Settings, logger) -> tuple[int, str
 def _scrape(args: argparse.Namespace, settings: Settings, logger) -> tuple[int, str]:
     """--weekly-scrape: the week (--week, else the oldest unfinished one since SC_COMPETITORS_FROM) gets up to
     --max-pages new pages, then its saved pages are stored, also if Amazon stopped the part early."""
-    from app import competitors
-
     asins = load_asin_list(settings.asin_file).asins
+    if args.weeks:
+        return _scrape_weeks(args, settings, logger, asins)
     if args.week:
         start, end = parse_date(args.week[0]), parse_date(args.week[1])
         validate_week(start, end)
@@ -214,16 +225,86 @@ def _scrape(args: argparse.Namespace, settings: Settings, logger) -> tuple[int, 
             logger.info("Search Query Details: every week is scraped and stored; nothing to do")
             return 0, "scrape: every week scraped and stored"
         start, end = week
+    max_new = args.max_pages if args.max_pages is not None else DEFAULT_MAX_PAGES
+    return _scrape_week(args, settings, logger, start, end, asins, max_new)
+
+
+DEFAULT_MAX_PAGES = 400  # one part of --weekly-scrape, about 3 hours
+RETRY_WAIT_SECONDS = 300  # --weeks: wait after a lost connection, then carry on
+RETRY_LIMIT = 24  # --weeks: failures in a row with no new page saved (2 hours) before giving up
+
+
+def _week_range(first: str, last: str) -> list[tuple[dt.date, dt.date]]:
+    """The Sunday-Saturday weeks from FROM (a Sunday) to TO (a Saturday), oldest first."""
+    start, end = parse_date(first), parse_date(last)
+    validate_week(start, start + dt.timedelta(days=6))
+    validate_week(end - dt.timedelta(days=6), end)
+    if end < start:
+        raise PeriodError(f"--weeks: {last} is before {first}")
+    return [(start + dt.timedelta(days=7 * i), start + dt.timedelta(days=7 * i + 6))
+            for i in range((end - start).days // 7 + 1)]
+
+
+def _scrape_weeks(args: argparse.Namespace, settings: Settings, logger, asins: list[str]) -> tuple[int, str]:
+    """--weekly-scrape --weeks: every week of the range in turn, all its pages left, then stored. A lost connection
+    (browser or MySQL) is retried after RETRY_WAIT_SECONDS; a sign-in or captcha problem stops the run (exit 4)."""
+    import time
+
+    from app import competitors
+    from app.sellercentral import SellerCentralError
+
+    weeks = _week_range(*args.weeks)
+    logger.info("Search Query Details: %d weeks, %s..%s", len(weeks), weeks[0][0], weeks[-1][1])
+    done = []
+    for start, end in weeks:
+        folder = settings.data_dir / "sellercentral" / end.isoformat()
+        failures = 0
+        while True:
+            plan = _scrape_plan(settings, start, end, asins)
+            total = sum(len(q) for q in plan.values())
+            saved = sum(competitors.page_file(folder, a, q).is_file() for a, qs in plan.items() for q in qs)
+            if saved == total and (args.dry_run or _loaded_pages(settings, end) >= len(list(folder.glob("*.json")))):
+                logger.info("Search Query Details: week %s..%s finished (%d pages), skipped", start, end, total)
+                break
+            try:
+                _scrape_week(args, settings, logger, start, end, asins, args.max_pages)
+            except (SellerCentralError, ConfigurationError):
+                raise  # sign-in, captcha or page problem: waiting will not fix it
+            except Exception as exc:  # noqa: BLE001 - lost connection, MySQL unreachable, browser crash
+                now = sum(competitors.page_file(folder, a, q).is_file() for a, qs in plan.items() for q in qs)
+                failures = 1 if now > saved else failures + 1
+                if failures > RETRY_LIMIT:
+                    raise
+                logger.warning("Week %s..%s stopped (%s: %s); trying again in %d minutes (%d of %d)", start, end,
+                               type(exc).__name__, str(exc).splitlines()[0][:200], RETRY_WAIT_SECONDS // 60,
+                               failures, RETRY_LIMIT)
+                time.sleep(RETRY_WAIT_SECONDS)
+                continue
+            if args.max_pages is not None:
+                break  # a page limit was given: one part per week
+            if args.dry_run or sum(competitors.page_file(folder, a, q).is_file()
+                                   for a, qs in plan.items() for q in qs) < total:
+                break  # the run went through the whole week; pages Amazon showed nothing for stay left
+        done.append(f"{end}")
+    print(f"--weeks {weeks[0][0]}..{weeks[-1][1]}: done ({len(weeks)} weeks)")
+    return 0, f"scrape weeks {weeks[0][0]}..{weeks[-1][1]} done: {', '.join(done)}"
+
+
+def _scrape_week(args: argparse.Namespace, settings: Settings, logger, start: dt.date, end: dt.date,
+                 asins: list[str], max_new: int | None) -> tuple[int, str]:
+    """Open up to ``max_new`` (None: all) new pages of the week, then store everything saved for it."""
+    from app import competitors
+
     plan = _scrape_plan(settings, start, end, asins)
     folder = settings.data_dir / "sellercentral" / end.isoformat()
     total = sum(len(q) for q in plan.values())
     missing = sum(not competitors.page_file(folder, a, q).is_file() for a, qs in plan.items() for q in qs)
     if not missing:
         return _store(args, settings, logger, start, end, asins)
-    logger.info("Search Query Details: week %s..%s, %d of %d pages left; this run opens up to %d", start, end,
-                missing, total, args.max_pages)
+    logger.info("Search Query Details: week %s..%s, %d of %d pages left; this run opens up to %s", start, end,
+                missing, total, max_new if max_new is not None else "all of them")
     try:
-        competitors.capture_week(settings, end, plan, folder, max_new=args.max_pages)
+        competitors.capture_week(settings, end, plan, folder, max_new=max_new)
     finally:  # whatever was saved, also when Amazon stopped the part, is stored (or previewed)
         saved = sum(competitors.page_file(folder, a, q).is_file() for a, qs in plan.items() for q in qs)
         print(f"{start}..{end}: {saved} of {total} pages saved ({len(plan)} ASINs); {total - saved} left")
