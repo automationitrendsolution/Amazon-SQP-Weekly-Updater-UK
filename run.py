@@ -69,6 +69,7 @@ SQP data, Amazon.co.uk (SP-API -> brandanalytics_uk):
 Competitor data, Seller Central UK (web scraping -> BrandAnalytics_Competitor_UK):
   python run.py --sc-login                                sign in once in the terminal (type the OTP), open a
                                                           test page and save the session; no Chrome window
+  python run.py --sc-login --fresh                        the same, after deleting the saved sign-in
   python run.py --weekly-scrape --dry-run --max-pages 20  test: scrape 20 pages, show what would be stored
   python run.py --weekly-scrape                           scrape up to 400 pages of the oldest unfinished week
                                                           and store them (cron, 3 times a day)
@@ -107,6 +108,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="With --weekly-scrape: every week from FROM (a Sunday) to TO (a Saturday), oldest first, "
                              "until all are scraped and stored. Finished weeks are skipped; no page limit unless "
                              "--max-pages is given; a lost connection is retried every 5 minutes for up to 2 hours.")
+    parser.add_argument("--fresh", action="store_true",
+                        help="With --sc-login: delete the saved sign-in first and sign in from scratch.")
     parser.add_argument("--max-pages", type=int, default=None, metavar="N",
                         help="With --weekly-scrape: new pages to open in this run (default 400, about 3 hours; "
                              "with --weeks: no limit).")
@@ -138,6 +141,8 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error("--week is for --weekly-scrape")
     if args.weeks and not args.weekly_scrape:
         parser.error("--weeks is for --weekly-scrape")
+    if args.fresh and not args.sc_login:
+        parser.error("--fresh is for --sc-login")
     if args.weeks and args.week:
         parser.error("use --week or --weeks, not both")
     if args.period and not (args.dry_run or args.apply):
@@ -191,7 +196,7 @@ def _run(args: argparse.Namespace, settings: Settings, logger) -> tuple[int, str
     if args.sc_login:
         from app import sellercentral
 
-        url, rows = sellercentral.login(settings)
+        url, rows = sellercentral.login(settings, fresh=args.fresh)
         print(f"Seller Central: signed in. Check page opened, {rows} competitor rows: {url}\n"
               f"Session saved for the next runs (copy it to another machine to sign that one in; keep it private): "
               f"{sellercentral.session_file(settings)}")

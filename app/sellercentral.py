@@ -175,9 +175,30 @@ def _screenshot(settings: Settings, page, name: str) -> Path | None:
     return shot
 
 
-def login(settings: Settings) -> tuple[str, int]:
+def forget_sign_in(settings: Settings) -> list[Path]:
+    """Delete this project's saved Seller Central sign-in (browser profile, session file and its marker), so the
+    next --sc-login starts from Amazon's empty sign-in form. What was removed."""
+    import shutil
+
+    removed = []
+    for path in (_profile_dir(settings), session_file(settings), _restored_marker(settings)):
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+        else:
+            continue
+        removed.append(path)
+    return removed
+
+
+def login(settings: Settings, fresh: bool = False) -> tuple[str, int]:
     """One-time sign-in in the terminal (OTP typed by the person); then CHECK_URL must show its table.
-    The session is saved. Returns the check page's address and its number of competitor rows."""
+    The session is saved. Returns the check page's address and its number of competitor rows. ``fresh``: forget
+    the saved sign-in first."""
+    if fresh:
+        for path in forget_sign_in(settings):
+            log.info("Removed the saved sign-in: %s", path)
     playwright, context = _open(settings)
     try:
         page = context.pages[0] if context.pages else context.new_page()
@@ -242,6 +263,38 @@ def _settle(page, timeout_ms: int = 30000) -> None:
     time.sleep(2)
 
 
+# Amazon has two sign-in pages: the classic one (#ap_email) and the newer one (#ap_email_login).
+EMAIL_FIELDS = ("#ap_email", "#ap_email_login", "input[type=email]", "input[name=email]")
+PASSWORD_FIELDS = ("#ap_password", "input[type=password][name=password]", "input[type=password]")
+
+
+def _fill_first(page, selectors: tuple[str, ...], value: str, timeout_ms: int) -> str | None:
+    """Fill the first of ``selectors`` that is visible (waiting up to ``timeout_ms`` for any); its selector."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        for selector in selectors:
+            try:
+                loc = page.locator(selector)
+                for i in range(loc.count()):
+                    if loc.nth(i).is_visible():
+                        loc.nth(i).fill(value)
+                        return selector
+            except Exception:
+                continue
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.5)
+
+
+def _choose_add_account(page) -> None:
+    """A "Choose an account" list of remembered accounts: use "Add account" for a clean email/password form."""
+    for selector in ("#ap-account-switcher-container a:has-text('Add account')", "a:has-text('Add account')",
+                     "a:has-text('Use another account')"):
+        if _click_if_present(page, selector, 1500):
+            _settle(page)
+            return
+
+
 OTP_DEVICE_RADIOS = "input[name='otpDeviceContext']"
 OTP_SEND_BUTTONS = ("#auth-send-code", "input#auth-send-code", "form#auth-select-device-form input[type=submit]",
                     "button:has-text('Send OTP')", "input[type=submit][value*='OTP' i]")
@@ -282,11 +335,15 @@ def _terminal_sign_in(settings: Settings, page) -> None:
     """Email and password from .env; the OTP from the person at the terminal; the account picker by name."""
     if not (settings.sc_email and settings.sc_password):
         raise ConfigurationError("set SELLERCENTRAL_EMAIL and SELLERCENTRAL_PASSWORD (or AMAZON_*) in .env")
-    if _fill_if_present(page, "#ap_email", settings.sc_email, 15000):
-        _click_if_present(page, "#continue")
-    if _fill_if_present(page, "#ap_password", settings.sc_password, 15000):
+    _choose_add_account(page)
+    email = _fill_first(page, EMAIL_FIELDS, settings.sc_email, 15000)
+    if email and not _click_if_present(page, "#continue", 3000):
+        page.press(email, "Enter")
+    password = _fill_first(page, PASSWORD_FIELDS, settings.sc_password, 15000)
+    if password:
         _click_if_present(page, "input[name=rememberMe]", 1000)
-        _click_if_present(page, "#signInSubmit")
+        if not _click_if_present(page, "#signInSubmit", 3000):
+            page.press(password, "Enter")
     _settle(page)
     _choose_otp_device(page)
     for _ in range(3):

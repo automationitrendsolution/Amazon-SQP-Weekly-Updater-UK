@@ -111,3 +111,56 @@ def test_no_otp_choice_page_means_nothing_to_do():
     page = _OtpChoicePage(0)
     page.url = "https://sellercentral.amazon.co.uk/ap/mfa?x=1"
     assert sellercentral._choose_otp_device(page) is False
+
+
+def test_fresh_forgets_the_saved_sign_in(tmp_path):
+    settings = config.load_settings()
+    profile = settings.data_dir / "browser" / "sellercentral-profile"
+    (profile / "Default").mkdir(parents=True)
+    (profile / "Default" / "Cookies").write_text("x", encoding="utf-8")
+    session_file(settings).write_text("{}", encoding="utf-8")
+    removed = sellercentral.forget_sign_in(settings)
+    assert profile in removed and session_file(settings) in removed
+    assert not profile.exists() and not session_file(settings).exists()
+    assert sellercentral.forget_sign_in(settings) == []  # nothing left: nothing to do
+
+
+class _Field:
+    def __init__(self, page, selector, visible):
+        self.page, self.selector, self.visible = page, selector, visible
+
+    def count(self):
+        return 1 if self.selector in self.page.fields else 0
+
+    def nth(self, i):
+        return self
+
+    def is_visible(self):
+        return self.page.fields[self.selector]
+
+    def fill(self, value):
+        self.page.filled[self.selector] = value
+
+
+class _FormPage:
+    def __init__(self, fields):
+        self.fields, self.filled = fields, {}
+
+    def locator(self, selector):
+        return _Field(self, selector, self.fields.get(selector))
+
+
+def test_the_newer_amazon_sign_in_form_is_filled():
+    page = _FormPage({"#ap_email_login": True, "input[name=email]": False})
+    assert sellercentral._fill_first(page, sellercentral.EMAIL_FIELDS, "me@example.com", 0) == "#ap_email_login"
+    assert page.filled == {"#ap_email_login": "me@example.com"}
+    assert sellercentral._fill_first(_FormPage({}), sellercentral.PASSWORD_FIELDS, "pw", 0) is None
+
+
+def test_fresh_is_only_for_sc_login():
+    import pytest
+
+    import run
+    assert run.build_parser().parse_args(["--sc-login", "--fresh"]).fresh
+    with pytest.raises(SystemExit):
+        run.validate_args(run.build_parser(), run.build_parser().parse_args(["--weekly-scrape", "--fresh"]))
