@@ -242,6 +242,42 @@ def _settle(page, timeout_ms: int = 30000) -> None:
     time.sleep(2)
 
 
+OTP_DEVICE_RADIOS = "input[name='otpDeviceContext']"
+OTP_SEND_BUTTONS = ("#auth-send-code", "input#auth-send-code", "form#auth-select-device-form input[type=submit]",
+                    "button:has-text('Send OTP')", "input[type=submit][value*='OTP' i]")
+
+
+def _choose_otp_device(page) -> bool:
+    """Amazon's "Where should we send the One Time Password?" page (/ap/mfa/new-otp), shown to a new machine:
+    pick the phone (asked in the terminal when there is more than one) and press Send OTP. False if not shown."""
+    if "/ap/mfa/new-otp" not in page.url and not page.locator(OTP_DEVICE_RADIOS).count():
+        return False
+    radios = page.locator(OTP_DEVICE_RADIOS)
+    count = radios.count()
+    if count > 1:
+        labels = []
+        for i in range(count):
+            try:
+                labels.append(" ".join(radios.nth(i).locator("xpath=ancestor::label[1]").inner_text().split()))
+            except Exception:
+                labels.append(f"option {i + 1}")
+        print("Amazon asks where to send the OTP:")
+        for i, label in enumerate(labels, 1):
+            print(f"  {i}. {label}")
+        answer = input(f"Choose 1-{count} [1]: ").strip() or "1"
+        choice = int(answer) - 1 if answer.isdigit() and 1 <= int(answer) <= count else 0
+        radios.nth(choice).check()
+    elif count == 1:
+        radios.first.check()
+    for selector in OTP_SEND_BUTTONS:
+        if _click_if_present(page, selector, 2000):
+            log.info("Seller Central: OTP requested (%s)", selector)
+            _settle(page)
+            return True
+    raise SellerCentralError(f"Amazon asks where to send the OTP, but its Send button was not found (on "
+                             f"{page.url.split('?')[0]})")
+
+
 def _terminal_sign_in(settings: Settings, page) -> None:
     """Email and password from .env; the OTP from the person at the terminal; the account picker by name."""
     if not (settings.sc_email and settings.sc_password):
@@ -251,6 +287,8 @@ def _terminal_sign_in(settings: Settings, page) -> None:
     if _fill_if_present(page, "#ap_password", settings.sc_password, 15000):
         _click_if_present(page, "input[name=rememberMe]", 1000)
         _click_if_present(page, "#signInSubmit")
+    _settle(page)
+    _choose_otp_device(page)
     for _ in range(3):
         if not _fill_if_present(page, "#auth-mfa-otpcode", "", 15000):
             break
