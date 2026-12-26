@@ -310,5 +310,24 @@ def _terminal_sign_in(settings: Settings, page) -> None:
         except Exception:
             print("Could not choose the account by itself; the screenshot shows the page.")
     if not _signed_in(page):
-        raise SellerCentralError(f"sign-in did not reach Seller Central (on {page.url.split('?')[0]}); screenshot: "
-                                 f"{_screenshot(settings, page, 'signin')}")
+        raise SellerCentralError(f"sign-in did not reach Seller Central (on {page.url.split('?')[0]}){_amazon_says(page)}"
+                                 f"; screenshot: {_screenshot(settings, page, 'signin')}")
+
+
+def _amazon_says(page) -> str:
+    """Amazon's message on a sign-in page that did not go through (wrong password, captcha, ...), if any."""
+    texts = []
+    for selector in ("#auth-error-message-box", "#auth-warning-message-box", ".a-alert-content",
+                     "#auth-captcha-image-container", "#captchacharacters", "form[name=signIn] h1", "h1", "h4"):
+        try:
+            loc = page.locator(selector)
+            for i in range(min(loc.count(), 3)):
+                if loc.nth(i).is_visible():
+                    text = " ".join(loc.nth(i).inner_text().split())
+                    if selector in ("#auth-captcha-image-container", "#captchacharacters"):
+                        text = text or "a captcha (type the characters) is shown"
+                    if text and text not in texts:
+                        texts.append(text)
+        except Exception:
+            continue
+    return f"; Amazon says: {' | '.join(texts)[:400]}" if texts else ""
